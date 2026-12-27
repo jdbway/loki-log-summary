@@ -48,6 +48,7 @@ class Config:
     lookback_seconds: int = env_int("INITIAL_LOOKBACK_SECONDS", 30, 1)
     overlap_seconds: int = env_int("QUERY_OVERLAP_SECONDS", 2, 0)
     loki_limit: int = env_int("LOKI_LIMIT", 5000, 100)
+    loki_timeout_seconds: int = env_int("LOKI_TIMEOUT_SECONDS", 30, 10)
     max_analysis_lines: int = env_int(
         "MAX_ANALYSIS_LINES", 30 if llm_provider == "ollama" else 120, 10
     )
@@ -216,7 +217,8 @@ def query_loki(config: Config, start_ns: int, end_ns: int) -> list[LogEntry]:
         }
     )
     payload = request_json(
-        f"{config.loki_url}/loki/api/v1/query_range?{params}", timeout=30
+        f"{config.loki_url}/loki/api/v1/query_range?{params}",
+        timeout=config.loki_timeout_seconds,
     )
     entries: list[LogEntry] = []
     for result in payload.get("data", {}).get("result", []):

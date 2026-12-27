@@ -111,6 +111,10 @@ def report_config() -> Config:
             '{job=~"docker|journald", service_name!="loki", service_name!="log-summary", container!="log-summary"} |~ `(?i)(error|panic|fatal|critical|exception|denied|refused|timeout|unreachable|out of memory|\\boom\\b|crash|traceback|segfault|unauthorized|unable to|failed|failure|GPU-HEALTH)`',
         ),
         loki_limit=env_int("REPORT_LOKI_LIMIT", 5000, 100),
+        # The 16h report query is split into hourly shards by Loki and scans
+        # hundreds of thousands of lines; ~35s is normal and a 30s client
+        # timeout fails the whole report. Keep headroom for growth.
+        loki_timeout_seconds=env_int("REPORT_LOKI_TIMEOUT_SECONDS", 120, 10),
         llm_config_path=os.getenv("LLM_CONFIG_PATH", "/config/llm-profiles.json"),
         llm_active_profile=os.getenv("REPORT_LLM_PROFILE", os.getenv("LLM_ACTIVE_PROFILE", "")),
         llm_timeout_seconds=env_int("REPORT_LLM_TIMEOUT_SECONDS", 300, 10),

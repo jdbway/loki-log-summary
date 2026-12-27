@@ -132,6 +132,7 @@ state database. It writes `latest.html`, dated HTML reports,
 
 Important report settings are `REPORT_SCHEDULE` (comma-separated `HH:MM` local
 times), `REPORT_TIMEZONE`, `REPORT_LOOKBACK_HOURS`,
+`REPORT_LOKI_TIMEOUT_SECONDS` (Loki query timeout, default 120),
 `REPORT_SCHEDULE_ENABLED`, `REPORT_ALERT_THRESHOLD` (`critical`, `high`,
 `medium`, or `low`), and `REPORT_RUN_ON_START`. The worker persists completed
 schedule slots in `REPORT_STATE_PATH`, so a missed scheduled run is performed
