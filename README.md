@@ -46,6 +46,12 @@ It does two different things, deliberately:
 The mapping never leaves the process, and the model's answer is mapped back
 before the report is written, so a human still reads real hostnames.
 
+The published report page and `latest-report.json` also quote recent evidence
+(`source_summary.recent_evidence`), and that copy never reaches a provider. It
+goes through the same DROP pass only (`Redactor.scrub_for_report`): every
+credential shape is gone, while hosts, IPs and container ids stay exactly as
+the logs wrote them — no pseudonyms, nothing to map back.
+
 Host names are harvested from the Loki stream labels, so there is nothing to
 configure and nothing deployment-specific in this repo. Deployment-tuned scoring
 rules live in `TUNED_RULES` and pass through the same redactor as the evidence,
@@ -63,8 +69,9 @@ file and point `LLM_API_KEY_FILE` at it.
 
 `LLM_PROVIDER=anthropic` uses Anthropic's `/v1/messages` endpoint. Set
 `LLM_API_KEY_FILE` to a mounted secret and select the desired model in the
-provider profile. The fleet-report deployment uses the `claude` profile when
-`REPORT_LLM_PROFILE` is not overridden.
+provider profile. The fleet-report deployment selects its analyzer with
+`REPORT_LLM_PROFILE` (falling back to the config file's active key); the footer
+of each generated report names the profile that actually produced it.
 
 The local Ollama profile intentionally uses smaller prompt and output defaults
 for the available 4k context. OpenAI-compatible profiles use larger defaults,

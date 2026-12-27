@@ -120,6 +120,18 @@ def report_config() -> Config:
     )
 
 
+def analysis_profile_name(config: Config | None = None) -> str:
+    """The profile a run analyzed with: env override first, else the file's active key.
+
+    Resolved through active_llm_settings() - the same precedence analyze() uses -
+    so the footer can never disagree with the provider that produced the report.
+    """
+    try:
+        return active_llm_settings(config or report_config()).name
+    except Exception:
+        return "unknown"
+
+
 def render_entries(entries) -> str:
     lines = []
     for item in entries:
@@ -140,11 +152,30 @@ def source_summary(entries: list) -> dict:
         entry.labels.get("service_name") or entry.labels.get("container") or entry.labels.get("unit") or "unknown"
         for entry in entries
     )
+    # recent_evidence is published on the report page and in
+    # latest-report.json, so it gets the DROP pass the LLM prompt gets -
+    # credentials leave, hosts/IPs/emails stay readable.
     recent = entries[-12:]
+    redactor = Redactor.from_entries(entries)
+    evidence = render_entries(recent)
+    scrub = getattr(redactor, "scrub_for_report", None)
+    if callable(scrub):
+        recent_evidence = scrub(evidence)
+    else:
+        # Compatibility with an older redact.py mounted over /app/redact.py:
+        # use its secret-only passes where present, else scrub+restore.
+        drop = getattr(redactor, "_drop_secrets", None)
+        sweep = getattr(redactor, "_sweep_entropy", None)
+        if callable(drop) and callable(sweep):
+            recent_evidence = sweep(drop(evidence))
+        elif hasattr(redactor, "scrub") and hasattr(redactor, "restore_obj"):
+            recent_evidence = redactor.restore_obj(redactor.scrub(evidence))
+        else:
+            raise AttributeError("Redactor has no report-safe redaction method")
     return {
         "hosts": [{"name": name, "lines": count} for name, count in hosts.most_common(12)],
         "services": [{"name": name, "lines": count} for name, count in services.most_common(20)],
-        "recent_evidence": render_entries(recent),
+        "recent_evidence": recent_evidence,
     }
 
 
@@ -240,7 +271,9 @@ There are {len(entries)} filtered log lines, represented by {len(selected)} dedu
         raise ValueError(f"LLM returned invalid or truncated JSON ({len(raw_response)} characters)")
     # Put the real names back before anything is written or published.
     parsed = redactor.restore_obj(parsed)
-    return normalize_report(parsed, entries)
+    report = normalize_report(parsed, entries)
+    report["analysis_profile"] = settings.name
+    return report
 
 def summary_for(report: dict, label: str, generated_at: str) -> dict:
     return {
@@ -331,7 +364,7 @@ def render_html(report: dict, summary: dict) -> str:
 <section class="tier"><div class="tier-head"><div class="tier-dot low"></div><h2>Resolved During Window</h2><span class="tier-count">{len(report.get("resolved", []))} items</span></div>{resolved or '<div class="empty-note">No resolved issues were identified.</div>'}</section>
 <section class="coverage"><h2>Data Coverage · {report["raw_lines"]} filtered lines</h2><div class="coverage-grid"><div><h3>Hosts</h3><ul>{hosts}</ul></div><div><h3>Services</h3><ul>{services}</ul></div></div><details><summary>Recent filtered evidence</summary><div class="evidence">{esc(coverage.get("recent_evidence", "No filtered evidence returned."))}</div></details></section>
 <section class="tier"><div class="tier-head"><div class="tier-dot low"></div><h2>GPU Trend</h2></div><div class="empty-note">{esc(gpu)}</div></section>
-<footer>Data source: Loki @ {esc(ReportConfig.loki_url)} · Claude analysis profile · service_name="loki" and generated summary logs excluded from the report query.</footer></div></body></html>'''
+<footer>Data source: Loki @ {esc(ReportConfig.loki_url)} · analysis profile: {esc(report.get("analysis_profile", "unknown"))} · service_name="loki" and generated summary logs excluded from the report query.</footer></div></body></html>'''
 
 
 def write_report(report: dict, label: str, now: datetime) -> dict:
@@ -348,9 +381,10 @@ def write_report(report: dict, label: str, now: datetime) -> dict:
     return summary
 
 
-def failed_report(label: str, now: datetime, error: Exception, hours: int, entries: list | None = None) -> dict:
+def failed_report(label: str, now: datetime, error: Exception, hours: int, entries: list | None = None, config: Config | None = None) -> dict:
     entries = entries or []
-    description = f"The report could not produce a trustworthy Claude analysis: {error}. No fleet health conclusion should be drawn from this run."
+    profile = analysis_profile_name(config)
+    description = f"The report could not produce a trustworthy LLM analysis: {error}. No fleet health conclusion should be drawn from this run."
     report = {
         "headline": f"Fleet report unavailable: {error}",
         "findings": [{
@@ -358,7 +392,7 @@ def failed_report(label: str, now: datetime, error: Exception, hours: int, entri
             "title": "Fleet report analysis failed",
             "description": description,
             "host": "fleet-report",
-            "service": "claude",
+            "service": profile,
             "evidence": [f"The run collected {len(entries)} filtered log lines before analysis failed."],
             "occurrences": 1,
             "last_seen": now.isoformat(timespec="seconds"),
@@ -369,6 +403,7 @@ def failed_report(label: str, now: datetime, error: Exception, hours: int, entri
         "raw_lines": len(entries),
         "lookback_hours": hours,
         "analysis_error": str(error),
+        "analysis_profile": profile,
         "source_summary": source_summary(entries),
     }
     return write_report(report, label, now)
@@ -425,7 +460,7 @@ def run_report(hours: int, label: str) -> dict:
             summary = write_report(report, label, now)
         except Exception as error:
             print(f"report failed: {error}", flush=True)
-            summary = failed_report(label, now, error, hours, entries)
+            summary = failed_report(label, now, error, hours, entries, config)
         try:
             publish_home_assistant(summary)
         except Exception as error:

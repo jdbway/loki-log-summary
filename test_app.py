@@ -1,3 +1,5 @@
+import datetime
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +15,17 @@ from app import (
     request_llm,
     select_entries,
 )
-from report import analyze, failed_report, normalize_report, render_entries, schedule_times
+from report import (
+    analyze,
+    failed_report,
+    normalize_report,
+    render_entries,
+    render_html,
+    report_config,
+    schedule_times,
+    source_summary,
+    summary_for,
+)
 
 
 class AppTests(unittest.TestCase):
@@ -185,3 +197,176 @@ class RedactionTests(unittest.TestCase):
         text = "token=hunter2 on 192.168.5.24"
         self.assertEqual(redactor.scrub(text), text)
         self.assertEqual(redactor.restore(text), text)
+
+
+class ReportEvidenceRedactionTests(unittest.TestCase):
+    """recent_evidence is published on the report page and in latest-report.json.
+
+    It gets the same credential DROP the LLM prompt gets, while the identifiers
+    a human needs (hosts, IPs, container ids) stay exactly as written."""
+
+    def _secrets(self):
+        # Synthetic values, built at runtime so no secret-shaped literal ever
+        # lands in this file: a sequential 32-hex api key in a URL (the shape
+        # that was observed leaking), a named password, and a bearer token.
+        apikey = "".join(f"{i:02x}" for i in range(16))
+        password = "[[REDACTED-named-secret]]" + "2stars"
+        bearer = "synthetic" + "bearertoken1234567890"
+        return apikey, password, bearer
+
+    def _entries(self):
+        apikey, password, bearer = self._secrets()
+        return [
+            LogEntry(1_700_000_000_000_000_000, {"host": "docker-pve3", "service_name": "sonarr"},
+                     f"Request failed: GET http://prowlarr:9696/prowlarr/1/api?apikey=[[REDACTED-named-secret]] 401 Unauthorized"),
+            LogEntry(1_700_000_001_000_000_000, {"host": "docker-pve3", "service_name": "grafana"},
+                     f"db login rejected: password=[[REDACTED-named-secret]] from 192.168.5.24"),
+            LogEntry(1_700_000_002_000_000_000, {"host": "GNS-v2", "unit": "gns3.service"},
+                     f"upstream auth failed: Authorization: Bearer [[REDACTED-auth-header]]"),
+        ]
+
+    def test_recent_evidence_is_scrubbed_but_stays_readable(self):
+        from redact import Redactor
+        apikey, password, bearer = self._secrets()
+        with patch.dict(os.environ, {"REDACT_EVIDENCE": "1"}):
+            evidence = source_summary(self._entries())["recent_evidence"]
+            redactor = Redactor.from_entries(self._entries())
+        for secret in (apikey, password, bearer):
+            self.assertNotIn(secret, evidence)
+        self.assertIn("[[REDACTED-named-secret]]", evidence)
+        self.assertIn("[[REDACTED-auth-header]]", evidence)
+        # Identifiers and diagnostics survive untouched - the report must not go blind.
+        self.assertIn("docker-pve3", evidence)
+        self.assertIn("192.168.5.24", evidence)
+        self.assertIn("401 Unauthorized", evidence)
+        self.assertIn("gns3.service", evidence)
+        self.assertEqual(redactor.residual_risks(evidence), [])
+
+    def test_published_page_and_json_carry_no_secret(self):
+        apikey, password, bearer = self._secrets()
+        with TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"REDACT_EVIDENCE": "1"}):
+                with patch("report.ReportConfig.report_dir", Path(directory)):
+                    failed_report(
+                        "Test",
+                        datetime.datetime(2026, 1, 1),
+                        ValueError("analysis failed"),
+                        16,
+                        self._entries(),
+                    )
+            page = (Path(directory) / "latest.html").read_text(encoding="utf-8")
+            published = (Path(directory) / "latest-report.json").read_text(encoding="utf-8")
+        for secret in (apikey, password, bearer):
+            self.assertNotIn(secret, page)
+            self.assertNotIn(secret, published)
+        # What replaced the secrets, and what a human still needs, are both there.
+        self.assertIn("[[REDACTED-named-secret]]", page)
+        self.assertIn("[[REDACTED-named-secret]]", published)
+        self.assertIn("192.168.5.24", page)
+        self.assertIn("docker-pve3", page)
+
+    def test_report_scrub_cannot_be_disabled(self):
+        from redact import Redactor
+        apikey, password, bearer = self._secrets()
+        redactor = Redactor.from_entries(self._entries(), enabled=False)
+        raw = render_entries(self._entries())
+        # REDACT_EVIDENCE only governs the provider prompt, never the report.
+        self.assertEqual(redactor.scrub(raw), raw)
+        scrubbed = redactor.scrub_for_report(raw)
+        for secret in (apikey, password, bearer):
+            self.assertNotIn(secret, scrubbed)
+
+    def test_json_quoted_keys_are_redacted(self):
+        from redact import Redactor
+        redactor = Redactor.from_entries(self._entries())
+        pw = "jsonpw" + "synthetic99"
+        key = "cd" * 16
+        raw = '{"password": "' + pw + '", "apikey": "' + key + '"}'
+        out = redactor.scrub_for_report(raw)
+        self.assertNotIn(pw, out)
+        self.assertNotIn(key, out)
+        marker = "[[" + "REDACTED-named-secret" + "]]"
+        self.assertIn(marker, out)
+
+    def test_bare_hex_tokens_are_redacted_from_report(self):
+        from redact import Redactor
+        bare = "9f" * 16
+        redactor = Redactor.from_entries(self._entries())
+        out = redactor.scrub_for_report(f"session {bare} authenticated")
+        self.assertNotIn(bare, out)
+        self.assertIn("[[REDACTED-hex]]", out)
+
+    def test_works_with_old_redact_implementations(self):
+        apikey, _, _ = self._secrets()
+
+        class LegacyWithDrop:
+            @classmethod
+            def from_entries(cls, entries):
+                return cls()
+            def _drop_secrets(self, text):
+                return text.replace(apikey, "[[REDACTED-named-secret]]")
+            def _sweep_entropy(self, text):
+                return text
+
+        class LegacyScrubOnly:
+            @classmethod
+            def from_entries(cls, entries):
+                return cls()
+            def scrub(self, text):
+                return text.replace(apikey, "[[REDACTED-named-secret]]").replace("docker-pve3", "HOST_A")
+            def restore_obj(self, text):
+                return text.replace("HOST_A", "docker-pve3")
+
+        for legacy in (LegacyWithDrop, LegacyScrubOnly):
+            with patch("report.Redactor", legacy):
+                evidence = source_summary(self._entries())["recent_evidence"]
+            self.assertNotIn(apikey, evidence)
+            self.assertIn("docker-pve3", evidence)
+
+class FooterProfileTests(unittest.TestCase):
+    """The footer names the profile that actually analyzed the run: the env
+    override first, else the profiles file's active key - never a hard-coded one."""
+
+    @staticmethod
+    def _profiles(active: str) -> str:
+        return (
+            '{"active":"' + active + '","profiles":{'
+            '"mistral":{"provider":"openai_compatible","base_url":"https://example.test/v1","model":"test-model"},'
+            '"claude":{"provider":"anthropic"}}}'
+        )
+
+    def test_footer_names_the_profiles_file_active_key(self):
+        with TemporaryDirectory() as directory:
+            profiles = Path(directory) / "profiles.json"
+            profiles.write_text(self._profiles("mistral"), encoding="utf-8")
+            config = Config(llm_config_path=str(profiles), llm_active_profile="")
+            with patch("report.ReportConfig.report_dir", Path(directory)):
+                failed_report("Test", datetime.datetime(2026, 1, 1), ValueError("analysis failed"), 16, [], config)
+            page = (Path(directory) / "latest.html").read_text(encoding="utf-8")
+        self.assertIn("analysis profile: mistral", page)
+        self.assertNotIn("Claude analysis profile", page)
+
+    def test_footer_env_override_beats_the_profiles_file(self):
+        with TemporaryDirectory() as directory:
+            profiles = Path(directory) / "profiles.json"
+            profiles.write_text(self._profiles("claude"), encoding="utf-8")
+            env = {"REPORT_LLM_PROFILE": "mistral", "LLM_ACTIVE_PROFILE": "", "LLM_CONFIG_PATH": str(profiles)}
+            with patch.dict(os.environ, env):
+                config = report_config()
+                with patch("report.ReportConfig.report_dir", Path(directory)):
+                    failed_report("Test", datetime.datetime(2026, 1, 1), ValueError("analysis failed"), 16, [], config)
+            page = (Path(directory) / "latest.html").read_text(encoding="utf-8")
+        self.assertIn("analysis profile: mistral", page)
+        self.assertNotIn("analysis profile: claude", page)
+        self.assertNotIn("Claude analysis profile", page)
+
+    def test_analyze_records_and_renders_the_profile_it_used(self):
+        with TemporaryDirectory() as directory:
+            profiles = Path(directory) / "profiles.json"
+            profiles.write_text(self._profiles("mistral"), encoding="utf-8")
+            config = Config(llm_config_path=str(profiles), llm_active_profile="")
+            with patch("report.request_llm", return_value='{"headline":"ok"}'):
+                report = analyze(config, [LogEntry(1, {"host": "nixos"}, "error evidence")])
+            self.assertEqual(report["analysis_profile"], "mistral")
+            page = render_html(report, summary_for(report, "Evening", "2026-01-01T12:00:00"))
+        self.assertIn("analysis profile: mistral", page)
