@@ -112,9 +112,10 @@ def report_config() -> Config:
         ),
         loki_limit=env_int("REPORT_LOKI_LIMIT", 5000, 100),
         # The 16h report query is split into hourly shards by Loki and scans
-        # hundreds of thousands of lines; ~35s is normal and a 30s client
-        # timeout fails the whole report. Keep headroom for growth.
-        loki_timeout_seconds=env_int("REPORT_LOKI_TIMEOUT_SECONDS", 120, 10),
+        # hundreds of thousands of lines; 35-70s is normal and a 30s client
+        # timeout fails the whole report. Keep the client timeout above Loki's
+        # own 2m query timeout so a slow query surfaces Loki's error.
+        loki_timeout_seconds=env_int("REPORT_LOKI_TIMEOUT_SECONDS", 180, 10),
         llm_config_path=os.getenv("LLM_CONFIG_PATH", "/config/llm-profiles.json"),
         llm_active_profile=os.getenv("REPORT_LLM_PROFILE", os.getenv("LLM_ACTIVE_PROFILE", "")),
         llm_timeout_seconds=env_int("REPORT_LLM_TIMEOUT_SECONDS", 300, 10),

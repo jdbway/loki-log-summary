@@ -55,17 +55,17 @@ class AppTests(unittest.TestCase):
         self.assertEqual(schedule_times("20:00,12:00,invalid,12:00,25:00"), [(12, 0), (20, 0)])
 
     def test_query_loki_uses_configured_timeout(self):
-        config = Config(loki_timeout_seconds=120)
+        config = Config(loki_timeout_seconds=180)
         with patch("app.request_json", return_value={"data": {"result": []}}) as request:
             self.assertEqual(query_loki(config, 1, 2), [])
-        self.assertEqual(request.call_args.kwargs["timeout"], 120)
+        self.assertEqual(request.call_args.kwargs["timeout"], 180)
 
     def test_report_config_loki_timeout_is_overridable(self):
         with patch.dict(os.environ, {"REPORT_LOKI_TIMEOUT_SECONDS": "95"}):
             self.assertEqual(report_config().loki_timeout_seconds, 95)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("REPORT_LOKI_TIMEOUT_SECONDS", None)
-            self.assertEqual(report_config().loki_timeout_seconds, 120)
+            self.assertEqual(report_config().loki_timeout_seconds, 180)
 
     def test_report_counts_are_derived_from_findings(self):
         report = normalize_report({"headline": "degraded", "findings": [
