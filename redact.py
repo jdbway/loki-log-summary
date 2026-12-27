@@ -58,10 +58,10 @@ SECRET_RULES: list[tuple[str, re.Pattern[str]]] = [
     # Named like a credential, whatever the value looks like. Catches shapes
     # nobody anticipated, which is most of them.
     ("named-secret", re.compile(
-        r"(?i)\b([a-z0-9_.\-]*"
+        r"(?i)(?<![a-z0-9_.\-])[\"']?([a-z0-9_.\-]*"
         r"(?:token|secret|passwd|password|pwd|api[_-]?key|apikey|access[_-]?key|"
         r"private[_-]?key|credential|client[_-]?secret|auth)"
-        r"[a-z0-9_.\-]*)\s*[:=]\s*[\"']?([^\s\"',;]{4,})[\"']?")),
+        r"[a-z0-9_.\-]*)[\"']?\s*[:=]\s*[\"']?([^\s\"',;]{4,})[\"']?")),
     ("vendor-key", re.compile(
         r"\b(?:sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|"
         r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})")),
@@ -71,6 +71,10 @@ MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 HEXID_RE = re.compile(r"\b[0-9a-f]{12,64}\b")
+# Report-only: bare hex tokens (12-64 chars, either case) could be credentials
+# (API keys, session tokens) with no name next to them, so the published copy
+# drops them instead of keeping them readable like the prompt's ID_n aliases.
+REPORT_HEX_RE = re.compile(r"\b[0-9a-fA-F]{12,64}\b")
 # person.sarah / device_tracker.jon - real names in a structural shape.
 PERSON_ENTITY_RE = re.compile(r"\b(person|device_tracker|notify)\.([a-z0-9_]+)\b")
 
@@ -146,6 +150,30 @@ class Redactor:
         text = self._pseudonymize(text)
         text = self._sweep_entropy(text)
         return text
+
+    def scrub_for_report(self, text: str) -> str:
+        """Redact rendered evidence for the published report page/JSON.
+
+        The report HTML and latest-report.json never reach a provider; a human
+        reads them on the host. So only the DROP passes run: every secret shape
+        scrub() removes (tokens, keys, passwords, JWTs, authorization headers,
+        URL credentials, high-entropy blobs, bare hex tokens) is gone, while
+        hosts, IPs, MACs and emails stay exactly as the log wrote them.
+        Pseudonymization is skipped on purpose - there is no provider to blind,
+        no restore() is needed, and a dropped secret can never come back
+        because it never enters the maps.
+
+        This is deliberately NOT gated on REDACT_EVIDENCE: that switch exists
+        to control what is sent to an LLM provider, never whether the published
+        page/JSON may leak credentials.
+        """
+        if not text:
+            return text
+        text = self._drop_secrets(text)
+        text = self._sweep_entropy(text)
+        return REPORT_HEX_RE.sub(self._hex_marker, text)
+
+    _hex_marker = "[[REDACTED-" + "hex]]"
 
     def _drop_secrets(self, text: str) -> str:
         for kind, pattern in SECRET_RULES:
